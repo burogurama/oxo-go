@@ -1,11 +1,10 @@
 package oxo
 
 import (
-	"bufio"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"sync"
 
 	"github.com/burogurama/oxo-go/internal/note"
 )
@@ -67,45 +66,96 @@ type Message struct {
 	Meta     Meta
 }
 
-// emitter writes emit notes and reads their acks over the same stdin/stdout the
-// phase note arrived on. Emits are synchronous — write one, read its ack — so at
-// most one is ever in flight, which is also what keeps the engine's ack channel
-// from filling and dropping an ack.
+// emitter is a handler's view of the shared connection for one message: it tags
+// every emit with the message's deliver id so the engine stamps the right agent
+// chain. The connection routes the matching emit_ack back, so concurrent
+// handlers each get their own acks.
 type emitter struct {
-	r  *bufio.Reader
-	w  io.Writer
-	id int64
+	cn      *conn
+	deliver int64
 }
 
 func (e *emitter) emit(selector string, data map[string]any) error {
-	e.id++
-	var id int64 = e.id
-	if err := note.WriteFrame(e.w, note.Emit{
-		Type: note.TypeEmit, ID: id, Selector: selector, Data: data,
+	return e.cn.emit(e.deliver, selector, data)
+}
+
+// conn is the shared stdin/stdout transport for one Run. Concurrent handler
+// goroutines write notes (emit, done) onto stdout, serialized by wmu; an emit
+// then waits for the engine's emit_ack, which the run loop (the only reader)
+// routes back to it by id. closed is shut when the engine closes stdin, so an
+// emit awaiting an ack that will no longer come is released.
+type conn struct {
+	w   io.Writer
+	wmu sync.Mutex
+
+	mu       sync.Mutex
+	nextEmit int64
+	acks     map[int64]chan note.EmitAck
+	closed   chan struct{}
+	closeOne sync.Once
+}
+
+func newConn(w io.Writer) *conn {
+	return &conn{w: w, acks: make(map[int64]chan note.EmitAck), closed: make(chan struct{})}
+}
+
+// writeNote serializes one handler→engine note onto stdout.
+func (c *conn) writeNote(v any) error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	return note.WriteFrame(c.w, v)
+}
+
+// emit publishes data on selector for the message named by deliver, then waits
+// for its emit_ack. It returns the engine's rejection when the ack is an error,
+// or an error if the engine closed the connection before acknowledging — the
+// emit may still have been published, but its outcome is unconfirmed.
+func (c *conn) emit(deliver int64, selector string, data map[string]any) error {
+	c.mu.Lock()
+	c.nextEmit++
+	var id int64 = c.nextEmit
+	var ackCh chan note.EmitAck = make(chan note.EmitAck, 1)
+	c.acks[id] = ackCh
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.acks, id)
+		c.mu.Unlock()
+	}()
+
+	if err := c.writeNote(note.Emit{
+		Type: note.TypeEmit, ID: id, Deliver: deliver, Selector: selector, Data: data,
 	}); err != nil {
 		return fmt.Errorf("oxo: write emit: %w", err)
 	}
 
-	var (
-		body []byte
-		err  error
-	)
-	body, err = note.ReadFrame(e.r)
-	if err != nil {
-		return fmt.Errorf("oxo: read emit_ack: %w", err)
+	select {
+	case ack := <-ackCh:
+		if ack.Status == note.StatusError {
+			return fmt.Errorf("oxo: emit %q rejected: %s", selector, ack.Error)
+		}
+		return nil
+	case <-c.closed:
+		return fmt.Errorf("oxo: emit %q unacknowledged: engine closed the connection", selector)
 	}
-	var ack note.EmitAck
-	if err := json.Unmarshal(body, &ack); err != nil {
-		return fmt.Errorf("oxo: decode emit_ack: %w", err)
-	}
-	if ack.Type != note.TypeEmitAck {
-		return fmt.Errorf("oxo: expected emit_ack, got %q", ack.Type)
-	}
-	if ack.ID != id {
-		return fmt.Errorf("oxo: emit_ack id mismatch: want %d, got %d", id, ack.ID)
-	}
-	if ack.Status == note.StatusError {
-		return fmt.Errorf("oxo: emit %q rejected: %s", selector, ack.Error)
-	}
-	return nil
 }
+
+// routeAck hands an emit_ack to the emit waiting on its id. An ack with no
+// waiter (the emit already returned, or none was sent) is dropped; the ack
+// channel is buffered so a delivered ack never blocks the run loop.
+func (c *conn) routeAck(a note.EmitAck) {
+	c.mu.Lock()
+	var (
+		ackCh chan note.EmitAck
+		ok    bool
+	)
+	ackCh, ok = c.acks[a.ID]
+	c.mu.Unlock()
+	if ok {
+		ackCh <- a
+	}
+}
+
+// closeAcks releases every emit still awaiting an ack: the engine has closed
+// stdin, so no further acks will arrive.
+func (c *conn) closeAcks() { c.closeOne.Do(func() { close(c.closed) }) }

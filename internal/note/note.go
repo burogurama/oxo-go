@@ -1,17 +1,25 @@
 // Package note defines the goxo engine↔handler IPC: small JSON "notes" framed
 // over the handler's stdin/stdout. This is the handler side of the protocol the
 // goxo engine speaks.
+//
+// A handler process is long-lived and may have several messages in flight at
+// once, so notes carry ids that disambiguate which message they concern. Each
+// deliver carries a message id; the matching done echoes it. An emit names the
+// message it was produced for (its deliver id) so the engine stamps that
+// message's agent chain. An emit also carries its own id that the emit_ack
+// echoes.
 package note
 
-// Note types. Engine→handler: init, start, deliver, emit_ack. Handler→engine:
-// emit, done.
+// Note types. Engine→handler: init, deliver, emit_ack, shutdown.
+// Handler→engine: emit, done, pickup.
 const (
-	TypeInit    = "init"
-	TypeStart   = "start"
-	TypeDeliver = "deliver"
-	TypeEmitAck = "emit_ack"
-	TypeEmit    = "emit"
-	TypeDone    = "done"
+	TypeInit     = "init"
+	TypeDeliver  = "deliver"
+	TypeEmitAck  = "emit_ack"
+	TypeShutdown = "shutdown"
+	TypeEmit     = "emit"
+	TypeDone     = "done"
+	TypePickup   = "pickup"
 )
 
 // Outcome statuses carried by emit_ack and done.
@@ -22,7 +30,7 @@ const (
 
 // ProtocolVersion is the note IPC version this handler speaks. The engine
 // declares its version in init; a mismatch means the wire contract has diverged.
-const ProtocolVersion = 1
+const ProtocolVersion = 2
 
 // Identity names the agent instance the handler runs as. It mirrors the OXO
 // agent identity (key, universe).
@@ -48,13 +56,6 @@ type Init struct {
 	Inputs   []string       `json:"inputs,omitempty"`
 }
 
-// Start runs the handler's start phase: its optional lifecycle work, which any
-// handler may implement whether or not it consumes messages. It carries no
-// data; the handler emits and then sends done.
-type Start struct {
-	Type string `json:"type"`
-}
-
 // Deliver hands the handler one decoded scan-message. Data is the proto fields
 // as a plain JSON-like dict.
 type Deliver struct {
@@ -75,10 +76,21 @@ type EmitAck struct {
 	Error  string `json:"error,omitempty"`
 }
 
-// Emit is a handler's request to publish a message on one of its output selectors.
+// Shutdown asks a handler to stop within DeadlineMS. The engine also closes
+// stdin on shutdown, which is the handler's authoritative cue to drain and exit.
+type Shutdown struct {
+	Type       string `json:"type"`
+	DeadlineMS int64  `json:"deadline_ms,omitempty"`
+}
+
+// Emit is a handler's request to publish a message on one of its output
+// selectors. Deliver names the message (a deliver id) this emit was produced
+// for, so the engine stamps that message's agent chain. ID is the emit's own
+// id, echoed by the emit_ack.
 type Emit struct {
 	Type     string         `json:"type"`
 	ID       int64          `json:"id"`
+	Deliver  int64          `json:"deliver,omitempty"`
 	Selector string         `json:"selector"`
 	Data     map[string]any `json:"data"`
 }
@@ -90,4 +102,11 @@ type Done struct {
 	ID     int64  `json:"id"`
 	Status string `json:"status"`
 	Error  string `json:"error,omitempty"`
+}
+
+// Pickup reports that the handler has taken the deliver with this id off the
+// wire, before it runs the message.
+type Pickup struct {
+	Type string `json:"type"`
+	ID   int64  `json:"id"`
 }

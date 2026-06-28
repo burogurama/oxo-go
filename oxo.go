@@ -1,8 +1,11 @@
 // Package oxo is the Go SDK for writing OXO agents hosted by the goxo engine.
-// An author registers a handler per selector and an optional start hook, then
-// calls Run; messages arrive as plain dicts and the package handles the wire.
-// Run serves one engine phase and returns — the engine respawns the process per
-// message. Logs go to stderr; stdout is reserved for the protocol.
+// An author registers a handler per selector, then calls Run. Messages arrive
+// as plain dicts and the package handles the wire.
+//
+// Run drives one long-lived handler process: it reads the engine's init, then
+// serves every delivered message — each on its own goroutine, so a process
+// handles several at once — until the engine closes stdin. Logs go to stderr;
+// stdout is reserved for the protocol.
 //
 // For the engine and the note protocol, see https://github.com/burogurama/goxo.
 package oxo
@@ -10,10 +13,12 @@ package oxo
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
+	"sync"
 
 	"github.com/burogurama/oxo-go/internal/note"
 )
@@ -22,16 +27,10 @@ import (
 // message: the engine nacks it (poison messages are dropped, not requeued).
 type MessageFunc func(*Context, Message) error
 
-// StartFunc runs the agent's start phase, an optional lifecycle hook any agent
-// may implement whether or not it consumes messages. A non-nil return fails the
-// start phase.
-type StartFunc func(*Context) error
-
 // Agent collects the handlers an author registers, then runs one engine phase.
 // The zero value is not usable; build one with New.
 type Agent struct {
 	onMessage map[string]MessageFunc
-	onStart   []StartFunc
 	log       *slog.Logger
 }
 
@@ -50,18 +49,12 @@ func (a *Agent) OnMessage(selector string, fn MessageFunc) *Agent {
 	return a
 }
 
-// OnStart registers a start-phase hook. Hooks run in registration order; the
-// first to fail stops the phase. It returns the agent for chaining.
-func (a *Agent) OnStart(fn StartFunc) *Agent {
-	a.onStart = append(a.onStart, fn)
-	return a
-}
-
-// Run executes the one engine→handler phase on stdin/stdout, then returns. It
-// is the handler process's whole life: read init, read the phase note, dispatch
-// to a handler or the start hooks, and send done. A non-nil error means the IPC
-// broke (a malformed note, or stdout could not be written); a failing handler
-// is not an error here — it is reported to the engine as a done with an error
+// Run serves the handler process's whole life on stdin/stdout: it reads the
+// engine's init, then loops, dispatching each deliver note to its own goroutine
+// and routing each emit's acknowledgement back to the emitter. It returns when
+// the engine closes stdin and the in-flight handlers have drained. A non-nil
+// error means the IPC broke (a missing or malformed note); a failing handler is
+// not an error here — it is reported to the engine as a done with an error
 // status.
 func (a *Agent) Run() error {
 	return a.run(os.Stdin, os.Stdout)
@@ -89,85 +82,119 @@ func (a *Agent) run(r io.Reader, w io.Writer) error {
 		return fmt.Errorf("oxo: unsupported protocol version %d, want %d", in.Protocol, note.ProtocolVersion)
 	}
 
-	var phaseBody []byte
-	phaseBody, err = note.ReadFrame(br)
-	if err != nil {
-		return fmt.Errorf("oxo: read phase: %w", err)
-	}
-	var peek struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(phaseBody, &peek); err != nil {
-		return fmt.Errorf("oxo: decode phase type: %w", err)
-	}
-
-	ctx := &Context{
-		identity: identityFrom(in.Identity),
-		config:   in.Config,
-		log:      a.log,
-		em:       &emitter{r: br, w: w},
-	}
-
-	switch peek.Type {
-	case note.TypeStart:
-		return a.runStart(ctx, w)
-	case note.TypeDeliver:
-		var dlv note.Deliver
-		if err := json.Unmarshal(phaseBody, &dlv); err != nil {
-			return fmt.Errorf("oxo: decode deliver: %w", err)
+	var (
+		cn    *conn          = newConn(w)
+		ident Identity       = identityFrom(in.Identity)
+		cfg   map[string]any = in.Config
+		wg    sync.WaitGroup
+	)
+	for {
+		var body []byte
+		body, err = note.ReadFrame(br)
+		if err != nil {
+			// The engine closed stdin: stop accepting work, release any emit
+			// still awaiting an ack, and let the in-flight handlers write their
+			// dones before returning. A clean EOF is a normal shutdown.
+			cn.closeAcks()
+			wg.Wait()
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return fmt.Errorf("oxo: read note: %w", err)
 		}
-		return a.runDeliver(ctx, w, dlv)
-	default:
-		return fmt.Errorf("oxo: unexpected phase note %q", peek.Type)
+		var peek struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(body, &peek); err != nil {
+			cn.closeAcks()
+			wg.Wait()
+			return fmt.Errorf("oxo: decode note type: %w", err)
+		}
+		switch peek.Type {
+		case note.TypeDeliver:
+			var dlv note.Deliver
+			if err := json.Unmarshal(body, &dlv); err != nil {
+				cn.closeAcks()
+				wg.Wait()
+				return fmt.Errorf("oxo: decode deliver: %w", err)
+			}
+			if err := cn.writeNote(note.Pickup{Type: note.TypePickup, ID: dlv.ID}); err != nil {
+				a.log.Error("oxo: write pickup failed", "id", dlv.ID, "err", err)
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				a.handleDeliver(cn, ident, cfg, dlv)
+			}()
+		case note.TypeEmitAck:
+			var ack note.EmitAck
+			if err := json.Unmarshal(body, &ack); err != nil {
+				cn.closeAcks()
+				wg.Wait()
+				return fmt.Errorf("oxo: decode emit_ack: %w", err)
+			}
+			cn.routeAck(ack)
+		case note.TypeShutdown:
+			// Advisory: the engine also closes stdin, which is the real cue. The
+			// loop exits on that EOF once the in-flight handlers have drained.
+		default:
+			a.log.Warn("oxo: ignoring unexpected note", "type", peek.Type)
+		}
 	}
 }
 
-// runStart runs the start hooks in order and reports the first failure, then
-// sends done. Start carries no id, so done echoes 0 — the engine keys the start
-// outcome on status, not id.
-func (a *Agent) runStart(ctx *Context, w io.Writer) error {
-	var herr error
-	for _, fn := range a.onStart {
-		if err := fn(ctx); err != nil {
-			herr = err
-			break
-		}
-	}
-	return writeDone(w, 0, herr)
-}
-
-// runDeliver dispatches one message to its registered handler and sends done
+// handleDeliver runs one message's handler and reports its outcome as a done
 // echoing the deliver's id. A selector with no handler fails the message: the
 // engine binds the queue to declared inputs, so an unrouted deliver is a
-// misconfiguration, not something to drop silently.
-func (a *Agent) runDeliver(ctx *Context, w io.Writer, dlv note.Deliver) error {
+// misconfiguration, not something to drop silently. A panic in the handler is
+// recovered and reported as an error done, so one bad message cannot take down
+// the other messages sharing this process.
+func (a *Agent) handleDeliver(cn *conn, ident Identity, cfg map[string]any, dlv note.Deliver) {
 	var (
 		fn MessageFunc
 		ok bool
 	)
 	fn, ok = a.onMessage[dlv.Selector]
+	var herr error
 	if !ok {
-		return writeDone(w, dlv.ID, fmt.Errorf("no handler registered for selector %q", dlv.Selector))
+		herr = fmt.Errorf("no handler registered for selector %q", dlv.Selector)
+	} else {
+		ctx := &Context{
+			identity: ident,
+			config:   cfg,
+			log:      a.log,
+			em:       &emitter{cn: cn, deliver: dlv.ID},
+		}
+		msg := Message{
+			Selector: dlv.Selector,
+			Data:     dlv.Data,
+			Meta:     Meta{MessageID: dlv.Meta.MessageID, Headers: dlv.Meta.Headers},
+		}
+		herr = a.call(ctx, fn, msg)
 	}
-	msg := Message{
-		Selector: dlv.Selector,
-		Data:     dlv.Data,
-		Meta:     Meta{MessageID: dlv.Meta.MessageID, Headers: dlv.Meta.Headers},
+	if err := cn.writeNote(doneNote(dlv.ID, herr)); err != nil {
+		a.log.Error("oxo: write done failed", "id", dlv.ID, "err", err)
 	}
-	var herr error = fn(ctx, msg)
-	return writeDone(w, dlv.ID, herr)
 }
 
-// writeDone sends the phase's terminal done note: ok when herr is nil, error
+// call invokes one message handler, converting a panic into an error so it
+// settles as a failed message rather than crashing the process.
+func (a *Agent) call(ctx *Context, fn MessageFunc, msg Message) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("oxo: handler panicked: %v", r)
+		}
+	}()
+	return fn(ctx, msg)
+}
+
+// doneNote builds a message's terminal done: ok when herr is nil, error
 // (carrying herr's text) otherwise.
-func writeDone(w io.Writer, id int64, herr error) error {
-	done := note.Done{Type: note.TypeDone, ID: id, Status: note.StatusOK}
+func doneNote(id int64, herr error) note.Done {
+	d := note.Done{Type: note.TypeDone, ID: id, Status: note.StatusOK}
 	if herr != nil {
-		done.Status = note.StatusError
-		done.Error = herr.Error()
+		d.Status = note.StatusError
+		d.Error = herr.Error()
 	}
-	if err := note.WriteFrame(w, done); err != nil {
-		return fmt.Errorf("oxo: write done: %w", err)
-	}
-	return nil
+	return d
 }
