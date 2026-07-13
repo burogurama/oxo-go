@@ -12,8 +12,10 @@ import (
 // MaxFrameSize caps a single note's JSON body. Frames larger than this are
 // refused rather than allocated, so a corrupt or hostile length prefix can't
 // drive an unbounded allocation. It must stay below 4 GiB so a body length
-// always fits the 4-byte prefix.
-const MaxFrameSize = 256 << 20
+// always fits the 4-byte prefix. It matches the goxo engine's cap so a handler
+// never writes a frame the engine refuses to read, and reads never allocate
+// beyond what the engine would send.
+const MaxFrameSize = 64 << 20
 
 // ErrFrameTooLarge is returned when a frame's declared length exceeds
 // MaxFrameSize.

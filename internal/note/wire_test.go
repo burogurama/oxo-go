@@ -40,3 +40,12 @@ func TestReadFrame_RejectsOversizedPrefix(t *testing.T) {
 		t.Fatalf("expected ErrFrameTooLarge, got %v", err)
 	}
 }
+
+func TestMaxFrameSize_matchesGoxoEngine(t *testing.T) {
+	// The frame cap must match the goxo engine's MaxFrameSize so a handler and
+	// the engine agree on the largest note either side will accept.
+	const goxoEngineMaxFrameSize = 64 << 20
+	if MaxFrameSize != goxoEngineMaxFrameSize {
+		t.Fatalf("MaxFrameSize = %d, want %d (goxo engine cap)", MaxFrameSize, goxoEngineMaxFrameSize)
+	}
+}
