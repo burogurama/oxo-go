@@ -5,8 +5,8 @@ The Go SDK for writing [OXO](https://github.com/Ostorlab/oxo) agents.
 oxo-go is the thin Go client for the [goxo](https://github.com/burogurama/goxo)
 engine: goxo does the OXO heavy-lifting and drives your agent as a handler
 process, and oxo-go lets you write that handler in plain Go. You register a
-function per selector, an optional start hook, and call `Run`; messages arrive
-as plain dicts and you never touch the wire, protobuf, or any OXO detail.
+function per selector and call `Run`; messages arrive as plain dicts and you
+never touch the wire, protobuf, or any OXO detail.
 
 For the engine, the note protocol, and how to package a handler into an agent
 image, see the goxo repo and its `docs/`. This README is just the Go API.
@@ -26,11 +26,6 @@ import (
 
 func main() {
 	a := oxo.New()
-
-	a.OnStart(func(c *oxo.Context) error {
-		c.Log().Info("starting", "agent", c.Identity().Agent, "universe", c.Identity().Universe)
-		return nil
-	})
 
 	a.OnMessage("v3.asset.ip", func(c *oxo.Context, m oxo.Message) error {
 		host, _ := m.Data["host"].(string)
@@ -54,15 +49,14 @@ See [`examples/reporter`](examples/reporter) for the runnable version.
 ```go
 a := oxo.New()
 a.OnMessage(selector, func(c *oxo.Context, m oxo.Message) error { ... })  // one handler per input selector
-a.OnStart(func(c *oxo.Context) error { ... })                             // optional, runs once at boot
-a.Run()                                                                     // serve one engine phase, then return
+a.Run()                                                                     // serve the process until stdin closes, then return
 ```
 
-`OnMessage` and `OnStart` return the agent for chaining. A handler that returns
-an error fails its phase — the engine nacks a failed message and treats a failed
-start hook as a start failure. `Run` itself returns an error only if the IPC
-breaks (a malformed note, or stdout could not be written); a handler error is
-reported to the engine, not returned from `Run`.
+`OnMessage` returns the agent for chaining. A handler that returns an error
+fails its message — the engine nacks it (poison messages are dropped, not
+requeued). `Run` itself returns an error only if the IPC breaks (a malformed
+note, or stdout could not be written); a handler error is reported to the
+engine, not returned from `Run`.
 
 Inside a handler, the **`Context`** is your window onto the run:
 
