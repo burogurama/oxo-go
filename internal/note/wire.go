@@ -13,7 +13,7 @@ import (
 // refused rather than allocated, so a corrupt or hostile length prefix can't
 // drive an unbounded allocation. It must stay below 4 GiB so a body length
 // always fits the 4-byte prefix.
-const MaxFrameSize = 256 << 20
+const MaxFrameSize = 64 << 20
 
 // ErrFrameTooLarge is returned when a frame's declared length exceeds
 // MaxFrameSize.
